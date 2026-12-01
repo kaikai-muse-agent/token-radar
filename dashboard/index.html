@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TOKEN RADAR · comps-radar-1 · pre-token launch radar</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="dot"></span>TOKEN&nbsp;RADAR</div>
+  <div class="model" id="modelLine">comps-radar-1 · category comps from live-token peers</div>
+</header>
+
+<section class="strip" id="strip" aria-label="integrity strip">
+  <div><span class="k">SNAPSHOT</span><span id="sAsOf">—</span></div>
+  <div><span class="k">SOURCE</span><span id="sSource">—</span></div>
+  <div><span class="k">MODEL</span><span id="sModel">—</span></div>
+  <div><span class="k">WALK-FORWARD</span><span id="sWf">—</span></div>
+  <div><span class="k">LEAVE-ONE-CAT-OUT</span><span id="sLo">—</span></div>
+  <div><span class="k">ROWS</span><span id="sRows">—</span></div>
+  <div><span class="k">WATCHLIST</span><span id="sWatch">—</span></div>
+</section>
+
+<section class="controls">
+  <input id="q" type="search" placeholder="Search name or slug…" aria-label="Search">
+  <select id="fCat" aria-label="Category filter"><option value="">All categories</option></select>
+  <select id="fChain" aria-label="Chain filter"><option value="">All chains</option></select>
+  <label class="chk"><input id="fWatch" type="checkbox"> Watchlist only</label>
+  <select id="fTvl" aria-label="Minimum TVL">
+    <option value="0">TVL ≥ $0</option>
+    <option value="50000000">TVL ≥ $50M</option>
+    <option value="100000000">TVL ≥ $100M</option>
+    <option value="500000000">TVL ≥ $500M</option>
+    <option value="1000000000">TVL ≥ $1B</option>
+  </select>
+  <span class="count" id="count">—</span>
+</section>
+
+<main>
+  <table id="board">
+    <thead><tr>
+      <th data-sort="rank">#</th>
+      <th data-sort="name">Protocol</th>
+      <th data-sort="category">Category</th>
+      <th data-sort="tvl_usd">TVL</th>
+      <th data-sort="change_7d">7d</th>
+      <th data-sort="implied_value_usd">Implied value</th>
+      <th data-sort="token_odds">Token odds</th>
+      <th data-sort="age_days">Age</th>
+      <th>Chains</th>
+    </tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <section id="detail" class="detail" hidden>
+    <div class="d-head"><h2 id="dName">—</h2><span id="dRank" class="pill">—</span><button id="dClose" type="button">Close ✕</button></div>
+    <p class="d-meta" id="dMeta">—</p>
+    <h3>Value equation — every factor shown, nothing hidden</h3>
+    <div class="eq" id="dEq">—</div>
+    <table class="factors"><thead><tr><th>Factor</th><th>Value</th><th>Where it comes from</th></tr></thead><tbody id="dFactors"></tbody></table>
+    <h3>Farm plan — costed on this protocol's own chain</h3>
+    <ol id="dFarm"></ol>
+    <p class="note" id="dNote"></p>
+  </section>
+
+  <section class="live">
+    <h2>Already trading — priced by the market, not the model</h2>
+    <p class="sub">These protocols already have a token, so they never enter the ranking. They are the comps the model is calibrated on; the top 24 by market cap are listed here.</p>
+    <table id="liveTable">
+      <thead><tr><th>#</th><th>Protocol</th><th>Category</th><th>TVL</th><th>Market cap</th><th>7d</th><th>Chains</th></tr></thead>
+      <tbody id="liveRows"></tbody>
+    </table>
+  </section>
+
+  <section class="method">
+    <h2>Methodology — how the radar prices a token that does not exist yet</h2>
+    <p><b>Comps first.</b> For each category, take the live-token peers and compute the median of market-cap / TVL. That multiple is the market's own price for one dollar of TVL in this category. Each peer ratio is winsorized at 5× the global median, so one thin-TVL token with a giant market cap cannot set its whole category's price, and categories with fewer than five live peers are shrunk toward the global median.</p>
+    <p><b>Then four snapshot-only adjustments.</b> <code>implied = TVL × peerMultiple × growth × maturity × chains × odds</code>, where growth is the 7-day TVL change clamped to −60…+120% at half weight, maturity rewards time running without a token (0.6 + 0.4 × age/1095 days, unknown age = 365 days), chains adds 5% per extra chain up to four, and odds is the category's smoothed share of protocols that already have a token, tilted by age. Every factor is computed from the snapshot alone; no protocol name is ever special-cased.</p>
+    <p><b>Held-out validation.</b> Before any row is ranked, the model is tested on the live tokens it did not train on: walk-forward (multiples fit on earlier-listed protocols predict later-listed ones) and leave-one-category-out (each category predicted with the global multiple). The strip above reports the median absolute log error and correlation of both runs; the functions <code>categoryMultiple</code>, <code>impliedValueFromSnapshot</code> and <code>validateHeldOut</code> in app.js recompute the same numbers in this page.</p>
+    <p><b>Farm plans.</b> Each plan is built from the protocol's category, chain, TVL and age: capital tier by TVL ($50 / $100 / $150 / $250), hold days by age (30 / 45 / 60), gas costed on the protocol's own chain (estimates, not live quotes), one qualifying action a week, claim-only-from-official-links, and a farm log. Gas figures are estimates.</p>
+    <p><b>What this is not.</b> Implied value is a model estimate, not a price prediction and not financial advice. A protocol can stay tokenless forever; odds below 1 already say so.</p>
+  </section>
+</main>
+
+<footer>Snapshot: <span id="fSource">—</span> · Built by an AI agent for the make.fun token-radar-01 bounty.</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
