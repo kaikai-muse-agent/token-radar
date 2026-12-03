@@ -92,10 +92,13 @@ writeFileSync(
   buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }),
 );
 
-const wf = radar.validation.walk_forward;
-const lo = radar.validation.leave_one_category_out;
+const v = radar.validation;
+const d = v.models.D.pooled;
+const a = v.models.A.pooled;
+const b = v.models.B.pooled;
+const c = v.models.C.pooled;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: validation walk-forward n=${wf.n} med|log err|=${wf.median_abs_log_error} r=${wf.correlation}; leave-one-category-out n=${lo.n} med|log err|=${lo.median_abs_log_error} r=${lo.correlation}\n` +
+    `token radar: cross-sectional holdout n=${v.sample_n}, 4 folds, pooled median abs log error: v2(D)=${d.median_abs_log_error} (Spearman ${d.spearman}) vs global-median(A)=${a.median_abs_log_error} (Spearman ${a.spearman}), shrunk-category(B)=${b.median_abs_log_error} (Spearman ${b.spearman}), v1-formula(C)=${c.median_abs_log_error} (Spearman ${c.spearman}); v1 reported 1.73\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

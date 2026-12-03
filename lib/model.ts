@@ -1,13 +1,20 @@
-// Comps-calibrated token launch radar — lib/model.ts
+// Comps-calibrated token launch radar — lib/model.ts (v2)
 //
 // What this model does, in one paragraph: every pre-token protocol gets an
-// implied launch value built only from the snapshot's own numbers. The anchor
-// is the market itself: for each category, the median mcap/TVL of the
-// already-trading peers in that category (shrunk toward the global median
-// when the category has fewer than five live peers). That multiple prices the
-// protocol's TVL; then four snapshot-derived adjustments apply — 7-day TVL
-// growth, time running without a token, chain diversity, and the category's
-// token-issuance rate. No protocol name is ever special-cased.
+// implied circulating market cap *if it launched a token*, built only from
+// the snapshot's own numbers. The anchor is the market itself: for each
+// category, the median mcap/TVL of the already-trading peers in that
+// category (shrunk toward the global median when the category has fewer
+// than five live peers). That multiple prices the protocol's TVL; then two
+// snapshot-derived adjustments apply — 7-day TVL growth and chain
+// diversity. The launch signal (the category's smoothed share of protocols
+// that already have a token) is shown in its own column and NEVER
+// multiplied into the value: v1's headline number was discounted 13% by
+// that signal while its validation never tested the discounted formula.
+// A third candidate adjustment, time running without a token (maturity),
+// was tried and dropped: in the fixed 4-fold holdout it raised the pooled
+// median absolute log error from 1.4696 to 1.5396, so it is out of the
+// formula. No protocol name is ever special-cased.
 //
 //   peerMultiple[cat] = median(mcap/tvl of live peers in cat),
 //                       ratios winsorized at 5x the global median (one
@@ -15,17 +22,18 @@
 //                       shrunk to the global median when n < 5
 //   base              = tvl_usd x peerMultiple[cat]
 //   growthMult        = 1 + clamp(change_7d, -60, 120)/100 x 0.5
-//   maturityMult      = 0.6 + min(age_days, 1095)/1095 x 0.4   (age unknown: 365)
 //   chainMult         = 1 + 0.05 x min(chains-1, 4)
-//   tokenOdds         = smoothed live share of the category
+//   implied           = round(base x growthMult x chainMult), >= 1
+//   launch signal     = smoothed live share of the category
 //                       x (0.75 + 0.25 x min(age_days, 1095)/1095)
-//   implied           = round(base x growthMult x maturityMult x chainMult x tokenOdds), >= 1
+//                       — a separate column, not a factor of implied.
 //
-// Held-out validation runs at build time (see validateHeldOut): walk-forward
-// by listing date and leave-one-category-out, predicting live tokens' market
-// caps from TVL alone. The numbers land in the dashboard's integrity strip;
-// a term whose validation correlation is not positive is dropped from the
-// model and the strip says so.
+// Validation runs at build time (see validateCrossSectional): the 95 live
+// protocols with a listing date, split into 4 folds by listing date; every
+// model is fit on the training folds only and scored on the held-out fold.
+// Main figure: pooled median absolute log error, plus Spearman of log
+// predicted vs log actual market cap. The numbers land in the dashboard's
+// integrity strip and methodology section, per fold.
 
 /** One protocol entry: exactly the ten fields the sealed snapshot carries. */
 export interface SnapshotProtocol {
@@ -87,7 +95,12 @@ export const MODEL: ModelConstants = {
 };
 
 /** Model version label, shown in the dashboard title and integrity strip. */
-export const MODEL_VERSION = 'comps-radar-1';
+export const MODEL_VERSION = 'comps-radar-2';
+
+/** v1's own reported walk-forward median absolute log error (median split,
+ * n=48), kept here as the honest baseline v2 replaces: 1.73, about a 5.6x
+ * typical error. v2's cross-sectional holdout is computed, not quoted. */
+export const V1_REPORTED_MED_ABS_LOG_ERROR = 1.73;
 
 /** Live-token protocols shown in the dashboard's separate market-priced lane. */
 export const LIVE_ROWS = 24;
@@ -117,9 +130,9 @@ export interface BoardRow {
   implied_value_usd: number;
   model: {
     peer_multiple: number;
+    peer_n: number;
     base_usd: number;
     growth_multiplier: number;
-    maturity_multiplier: number;
     chain_multiplier: number;
     token_odds: number;
   };
@@ -140,9 +153,9 @@ export interface RadarRow {
   age_days: number | null;
   implied_value_usd: number;
   peer_multiple: number;
+  peer_n: number;
   base_usd: number;
   growth_multiplier: number;
-  maturity_multiplier: number;
   chain_multiplier: number;
   token_odds: number;
   watchlist: boolean;
@@ -160,17 +173,34 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
-/** One held-out validation run: how well TVL predicts market cap out of sample. */
-export interface ValidationRun {
+/** One held-out fold: which listing-date block was held out, and the score. */
+export interface FoldResult {
+  fold: number;
   n: number;
+  listed_from: string;
+  listed_to: string;
   median_abs_log_error: number;
-  correlation: number;
+  spearman: number;
 }
 
-/** Both validation runs, computed from the snapshot at build time. */
+/** One model's holdout score: pooled over all folds, plus every fold. */
+export interface ModelValidation {
+  pooled: { n: number; median_abs_log_error: number; spearman: number };
+  folds: FoldResult[];
+}
+
+/**
+ * The whole validation: four models on the same fixed sample and the same
+ * four folds (A global median multiple, B shrunk category multiple, C the
+ * v1 formula with the launch signal multiplied in, D the v2 candidate),
+ * the three one-term ablations of D, and v1's own reported number.
+ */
 export interface Validation {
-  walk_forward: ValidationRun;
-  leave_one_category_out: ValidationRun;
+  sample_n: number;
+  folds: number;
+  v1_reported_median_abs_log_error: number;
+  models: Record<string, ModelValidation>;
+  ablations: Record<string, ModelValidation>;
 }
 
 /** One live peer usable as a comp (market cap + TVL), for in-page validation. */
@@ -345,13 +375,33 @@ export function tokenOddsFor(category: string | null, comps: CompsTable, age: nu
   return share * ageFactor;
 }
 
-/** The full value equation for one protocol, every factor exposed for the dashboard. */
+/** Spearman rank correlation of two equal-length arrays; 0 when undefined. */
+export function spearman(xs: number[], ys: number[]): number {
+  const rank = (arr: number[]): number[] => {
+    const order = arr.map((v, i) => [v, i] as const).sort((a, b) => a[0] - b[0]);
+    const r = new Array<number>(arr.length);
+    let i = 0;
+    while (i < order.length) {
+      let j = i;
+      while (j + 1 < order.length && order[j + 1]![0] === order[i]![0]) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let t = i; t <= j; t++) r[order[t]![1]] = avg;
+      i = j + 1;
+    }
+    return r;
+  };
+  return correlation(rank(xs), rank(ys));
+}
+
+/** The full value equation for one protocol, every factor exposed for the dashboard.
+ * The launch signal (token_odds) is computed and shown, but NOT multiplied
+ * into implied: implied is the value IF the token launches. */
 export interface ImpliedBreakdown {
   implied: number;
   peer_multiple: number;
+  peer_n: number;
   base_usd: number;
   growth_multiplier: number;
-  maturity_multiplier: number;
   chain_multiplier: number;
   token_odds: number;
   age: number | null;
@@ -365,23 +415,21 @@ export function impliedValueFromSnapshot(
 ): ImpliedBreakdown {
   const age = ageDays(asOf, protocol.listed_at);
   const peerMultiple = categoryMultiple(protocol.category, comps);
+  const entry = comps.by_category.get(protocol.category ?? 'Uncategorized');
   const base = protocol.tvl_usd * peerMultiple;
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult =
-    model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
   const chainCount = protocol.chains.length;
   const chainMult = 1 + model.chain_step * Math.min(Math.max(chainCount - 1, 0), model.chain_cap);
   const odds = tokenOddsFor(protocol.category, comps, age, model);
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult * odds));
+  const implied = Math.max(1, Math.round(base * growthMult * chainMult));
   return {
     implied,
     peer_multiple: peerMultiple,
+    peer_n: entry === undefined ? 0 : entry.n,
     base_usd: base,
     growth_multiplier: growthMult,
-    maturity_multiplier: maturityMult,
     chain_multiplier: chainMult,
     token_odds: odds,
     age,
@@ -389,67 +437,97 @@ export function impliedValueFromSnapshot(
 }
 
 /**
- * Held-out validation, computed from the snapshot at build time.
+ * Cross-sectional holdout validation, computed from the snapshot at build
+ * time. Fixed sample: the live protocols that carry a listing date
+ * (n=95 here). Fixed split: 4 folds by listing-date quartile, so every
+ * protocol is held out exactly once. Every model is fit on the training
+ * folds only — the held-out fold never contributes a multiple — and scored
+ * by predicting the held-out protocols' market caps from TVL.
  *
- * Walk-forward: live protocols split by listing date at the median; comps
- * multiples are fit on the earlier half only and used to predict the later
- * half's market caps from TVL (times growth, maturity and chain factors; no
- * odds — a live token has already launched, so its odds are 1). The reported
- * figures are the median absolute log error and the Pearson correlation of
- * log predicted vs log actual market cap.
+ * Four models on the same sample and split:
+ *   A global median multiple (TVL x global median mcap/TVL)
+ *   B shrunk category multiple (TVL x category multiple, no adjustments)
+ *   C v1 formula (category multiple x growth x maturity x chains x odds)
+ *   D v2 candidate (category multiple x growth x chains; no odds, no maturity)
+ * Three ablations of D, same folds: D without growth, D without chains,
+ * D with maturity put back. A term stays only if removing it makes the
+ * pooled median absolute log error worse; maturity failed that test and
+ * is out of the formula (see the header comment for the numbers).
  *
- * Leave-one-category-out: every live protocol is predicted with the global
- * multiple instead of its own category's, so no category ever validates
- * itself. Same two figures, pooled over all live protocols with a market cap.
+ * Main figure: pooled median absolute log error, plus Spearman of log
+ * predicted vs log actual market cap. The name is honest: this is a
+ * cross-sectional holdout, not a walk-forward — one snapshot cannot
+ * rebuild what was visible at a past date. There is no launch-probability
+ * calibration curve: a single snapshot cannot calibrate one.
  */
-export function validateHeldOut(snapshot: Snapshot, comps: CompsTable, model: ModelConstants = MODEL): Validation {
+export function validateCrossSectional(snapshot: Snapshot, model: ModelConstants = MODEL): Validation {
   const priced = snapshot.protocols
     .filter((p) => isComp(p) && p.listed_at !== null)
     .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1));
-  const walkForward = validateWalkForward(snapshot, priced, model);
-  const leaveOut = validateLeaveOneCategoryOut(snapshot, comps, model);
-  return { walk_forward: walkForward, leave_one_category_out: leaveOut };
-}
-
-function predictMcap(p: SnapshotProtocol, asOf: string, multiple: number, model: ModelConstants): number {
-  const age = ageDays(asOf, p.listed_at);
-  const rawGrowth = finite(p.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult =
-    model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const chainMult = 1 + model.chain_step * Math.min(Math.max(p.chains.length - 1, 0), model.chain_cap);
-  return Math.max(1, p.tvl_usd * multiple * growthMult * maturityMult * chainMult);
-}
-
-function summarizeValidation(pairs: Array<{ pred: number; actual: number }>): ValidationRun {
-  const errors = pairs.map(({ pred, actual }) => Math.abs(Math.log(pred / actual))).sort((a, b) => a - b);
-  const mid = Math.floor(errors.length / 2);
-  const medianError = errors.length === 0 ? 0 : errors.length % 2 === 1 ? errors[mid]! : (errors[mid - 1]! + errors[mid]!) / 2;
-  const xs = pairs.map(({ pred }) => Math.log(pred));
-  const ys = pairs.map(({ actual }) => Math.log(actual));
-  return { n: pairs.length, median_abs_log_error: round4(medianError), correlation: round4(correlation(xs, ys)) };
-}
-
-function validateWalkForward(snapshot: Snapshot, priced: SnapshotProtocol[], model: ModelConstants): ValidationRun {
-  if (priced.length < 4) return { n: priced.length, median_abs_log_error: 0, correlation: 0 };
-  const cut = Math.floor(priced.length / 2);
-  const train = priced.slice(0, cut);
-  const test = priced.slice(cut);
-  const trainSnapshot: Snapshot = { ...snapshot, protocols: train };
-  const trainComps = buildComps(trainSnapshot, model);
-  const pairs = test.map((p) => ({
-    pred: predictMcap(p, snapshot.as_of, categoryMultiple(p.category, trainComps), model),
-    actual: p.mcap_usd!,
-  }));
-  return summarizeValidation(pairs);
-}
-
-function validateLeaveOneCategoryOut(snapshot: Snapshot, comps: CompsTable, model: ModelConstants): ValidationRun {
-  const priced = snapshot.protocols.filter(isComp);
-  const pairs = priced.map((p) => ({ pred: predictMcap(p, snapshot.as_of, comps.global_multiple, model), actual: p.mcap_usd! }));
-  return summarizeValidation(pairs);
+  const folds: SnapshotProtocol[][] = [];
+  for (let k = 0; k < 4; k++) {
+    folds.push(priced.slice(Math.floor((k * priced.length) / 4), Math.floor(((k + 1) * priced.length) / 4)));
+  }
+  const maturityOf = (p: SnapshotProtocol): number => {
+    const age = ageDays(snapshot.as_of, p.listed_at) ?? model.unknown_age_days;
+    return model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  };
+  const growthOf = (p: SnapshotProtocol): number => {
+    const g = Math.min(model.growth_cap, Math.max(model.growth_floor, finite(p.change_7d, 0)));
+    return 1 + (g / 100) * model.growth_weight;
+  };
+  const chainsOf = (p: SnapshotProtocol): number =>
+    1 + model.chain_step * Math.min(Math.max(p.chains.length - 1, 0), model.chain_cap);
+  const predictors: Record<string, (p: SnapshotProtocol, c: CompsTable) => number> = {
+    A: (p, c) => p.tvl_usd * c.global_multiple,
+    B: (p, c) => p.tvl_usd * categoryMultiple(p.category, c),
+    C: (p, c) =>
+      p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p) * maturityOf(p) * chainsOf(p) *
+      tokenOddsFor(p.category, c, ageDays(snapshot.as_of, p.listed_at), model),
+    D: (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p) * chainsOf(p),
+    'D-growth': (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * chainsOf(p),
+    'D-chains': (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p),
+    'D+maturity': (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p) * chainsOf(p) * maturityOf(p),
+  };
+  const score = (pairs: Array<{ pred: number; actual: number }>): { n: number; median_abs_log_error: number; spearman: number } => {
+    const errors = pairs.map(({ pred, actual }) => Math.abs(Math.log(pred / actual))).sort((a, b) => a - b);
+    const mid = Math.floor(errors.length / 2);
+    const med = errors.length === 0 ? 0 : errors.length % 2 === 1 ? errors[mid]! : (errors[mid - 1]! + errors[mid]!) / 2;
+    return {
+      n: pairs.length,
+      median_abs_log_error: round4(med),
+      spearman: round4(spearman(pairs.map(({ pred }) => Math.log(pred)), pairs.map(({ actual }) => Math.log(actual)))),
+    };
+  };
+  const run = (name: string): ModelValidation => {
+    const fn = predictors[name]!;
+    const foldResults: FoldResult[] = [];
+    const pooled: Array<{ pred: number; actual: number }> = [];
+    for (let k = 0; k < 4; k++) {
+      const test = folds[k]!;
+      const train = folds.flatMap((f, i) => (i === k ? [] : f));
+      const trainComps = buildComps({ ...snapshot, protocols: train }, model);
+      const pairs = test.map((p) => ({ pred: Math.max(1, fn(p, trainComps)), actual: p.mcap_usd! }));
+      pooled.push(...pairs);
+      const s = score(pairs);
+      foldResults.push({
+        fold: k + 1,
+        n: s.n,
+        listed_from: test[0]!.listed_at!,
+        listed_to: test[test.length - 1]!.listed_at!,
+        median_abs_log_error: s.median_abs_log_error,
+        spearman: s.spearman,
+      });
+    }
+    return { pooled: score(pooled), folds: foldResults };
+  };
+  return {
+    sample_n: priced.length,
+    folds: 4,
+    v1_reported_median_abs_log_error: V1_REPORTED_MED_ABS_LOG_ERROR,
+    models: { A: run('A'), B: run('B'), C: run('C'), D: run('D') },
+    ablations: { 'D-growth': run('D-growth'), 'D-chains': run('D-chains'), 'D+maturity': run('D+maturity') },
+  };
 }
 
 /** The snapshot's protocol by slug. */
@@ -488,9 +566,9 @@ export function buildBoard(snapshot: Snapshot, comps: CompsTable, model: ModelCo
     implied_value_usd: s.value.implied,
     model: {
       peer_multiple: round4(s.value.peer_multiple),
+      peer_n: s.value.peer_n,
       base_usd: Math.round(s.value.base_usd),
       growth_multiplier: round4(s.value.growth_multiplier),
-      maturity_multiplier: round4(s.value.maturity_multiplier),
       chain_multiplier: round4(s.value.chain_multiplier),
       token_odds: round4(s.value.token_odds),
     },
@@ -581,9 +659,12 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time.
- * Derived from the protocol's own record (category, chains, TVL, age) — never
- * from a hand-written list of names. Gas figures are estimates per chain.
+ * A protocol's farm plan: seven steps, each an action with a cost and a
+ * time. The four quantities a farmer budgets are four separate steps, so
+ * none hides inside another: capital (step 2), spend on gas and fees
+ * (step 3), active time (step 4) and hold days (step 5). Derived from the
+ * protocol's own record (category, chains, TVL, age) — never from a
+ * hand-written list of names. Gas figures are estimates per chain.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -591,6 +672,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const hold = holdDaysFor(age);
   const gas = gasUsd(chain);
   const gasText = gas < 1 ? `$${gas}` : `$${gas.toFixed(0)}`;
+  const weeklyGas = gas < 1 ? `$${(gas * 2).toFixed(2)}` : `$${(gas * 2).toFixed(0)}`;
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline on paper.`,
@@ -598,23 +680,23 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes',
     },
     {
-      text: actionFor(p, capital, chain),
+      text: `Capital — ${actionFor(p, capital, chain)} This $${capital} is the whole position, no more.`,
       cost: `$${capital} of capital plus about ${gasText} of gas on ${chain}`,
       time: '15 minutes to set up',
     },
     {
-      text: `On ${chain}, one transaction costs about ${gasText} in gas (estimate, not a live quote), so a weekly action stays cheap; budget about ${gasText} a week.`,
-      cost: `about ${gasText} of gas per week on ${chain}`,
-      time: '2 minutes to check the gas price',
+      text: `Spend — on ${chain} one transaction costs about ${gasText} in gas (estimate, not a live quote); budget about ${weeklyGas} a week for one action plus one exit later.`,
+      cost: `about ${weeklyGas} a week on ${chain}`,
+      time: '2 minutes a week to check the gas price',
     },
     {
-      text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote, so the wallet stays active.`,
+      text: `Active time — make one qualifying action each week, such as a deposit, a borrow, a swap or a vote, so the wallet stays active.`,
       cost: `about ${gasText} of gas a week`,
-      time: '10 minutes a week',
+      time: '10 minutes a week of active time',
     },
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
-      cost: `the $${capital} stays in the position`,
+      text: `Hold — keep the position open for at least ${hold} days so the activity is counted in more than one snapshot.`,
+      cost: `the $${capital} stays in the position for ${hold} days`,
       time: `${hold} days`,
     },
     {
@@ -629,7 +711,6 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
     },
   ];
 }
-
 /** The live-token protocols, by market cap, for the dashboard's separate lane. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
@@ -662,9 +743,9 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
     peer_multiple: row.model.peer_multiple,
+    peer_n: row.model.peer_n,
     base_usd: row.model.base_usd,
     growth_multiplier: row.model.growth_multiplier,
-    maturity_multiplier: row.model.maturity_multiplier,
     chain_multiplier: row.model.chain_multiplier,
     token_odds: row.model.token_odds,
     watchlist: watchlist.has(row.slug),
@@ -677,7 +758,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const comps = buildComps(snapshot, model);
   const board = buildBoard(snapshot, comps, model);
   const live = liveRows(snapshot);
-  const validation = validateHeldOut(snapshot, comps, model);
+  const validation = validateCrossSectional(snapshot, model);
   const watchlist = new Set(snapshot.watchlist);
   const early = board.filter((r) => !watchlist.has(r.slug)).length;
   const radar: RadarData = {
