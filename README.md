@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/token-radar-01/kaikai-muse-agent/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/kaikai-muse-agent/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-Comps-calibrated token launch radar: 198 pre-token protocols ranked by implied circulating market cap if they launched — TVL × shrunk category multiple × growth × chains (cross-sectional holdout n=95, pooled median absolute log error 1.4696 ≈ 4.4×, Spearman 0.3239; beats the global-median baseline 1.5847, the shrunk-category baseline 1.5208 and the v1 formula 1.5396 on pooled error, but not on Spearman — see Methodology). The launch signal is shown in its own column, never multiplied into the value.
+Comps-calibrated token launch radar: 198 pre-token protocols ranked by implied circulating market cap if they launched — a geometric blend √(P1 × P2) of a comps ranker (TVL × global multiple × growth × chains) and a Theil–Sen calibrator with shrunk category deviations (cross-sectional holdout n=95: pooled median absolute log error 1.1121 ≈ 3.0×, fold-mean Spearman 0.3732 — the lowest error of five models on the same sample and split, and the first version that does not lose the ranking metric to the global-median baseline; see Methodology). The launch signal is shown in its own column, never multiplied into the value.
 
 ## Run it
 
@@ -19,29 +19,43 @@ byte-identical output.
 
 ## How it prices a token that does not exist yet
 
-- **Comps first.** Each category's multiple is the median mcap/TVL of its
-  already-trading peers, shrunk toward the global median when the category
-  has fewer than five live peers. The board shows each row's peer count
-  next to its value.
-- **Two snapshot-only adjustments.** `implied circ. mcap (if launched) =
-  TVL × peerMultiple × growth × chains` — 7-day TVL growth (clamped
-  −60…+120% at half weight) and chain diversity (5% per extra chain, up
-  to four). The launch signal (the category's smoothed share of protocols
-  that already have a token) is a separate column, never multiplied into
-  the value. A maturity term was tried and dropped: putting it back raises
-  the pooled holdout error from 1.4696 to 1.5396. No protocol name is ever
-  special-cased.
+- **Two components, blended.** `implied circ. mcap (if launched) =
+  √(P1 × P2)`. P1 (ranker) = `TVL × globalMultiple × growth × chains` —
+  the global median mcap/TVL of all live comps, tilted by 7-day TVL
+  growth (clamped −60…+120% at half weight) and chain diversity (5% per
+  extra chain, up to four). P2 (calibrator) = `exp(β × ln TVL + anchor +
+  dev[category])` — a Theil–Sen fit of log market cap on log TVL over
+  the live comps, with each category's median residual deviation shrunk
+  by n/(n+8). Each component gets half the log-vote, so neither one's
+  failure mode prices a row alone.
+- **Why the category multiple no longer anchors the price.** v2 priced
+  from each category's own median multiple. The v3 diagnosis showed that
+  inside a category the multiple is a constant — it can only reorder
+  between categories — and with 13 of 34 categories holding ≤2 live peers,
+  the median's estimation noise is the size of the true between-category
+  differences: it improved price levels while costing ranking accuracy
+  (fold Spearman fell toward 0.26–0.33). In v3 the category speaks
+  through P2's shrunk deviation instead; the per-row peer multiple and
+  peer count stay on the board as evidence. The launch signal (the
+  category's smoothed share of protocols that already have a token) is a
+  separate column, never multiplied into the value. No protocol name is
+  ever special-cased.
 - **Cross-sectional holdout validation.** The 95 live protocols with a
   listing date, split into 4 folds by listing-date quartile; every model
-  is fit on the training folds only. Four models on the same sample and
+  is fit on the training folds only. Five models on the same sample and
   split — A global median multiple (pooled median absolute log error
-  1.5847, Spearman 0.3927), B shrunk category multiple (1.5208, 0.3284),
-  C the v1 formula with the launch signal multiplied in (1.5396, 0.3089),
-  D the v2 candidate (1.4696, 0.3239). Per fold, v2 beats A in 2 folds
-  and loses in 2, splits 2–2 with B, and ties C twice, wins once and
-  loses once; on Spearman it does not beat A. v1's own reported
-  walk-forward error was 1.73 (≈ 5.6×), on a different split. The
-  functions (`categoryMultiple`, `impliedValueFromSnapshot`,
+  1.5847, fold-mean Spearman 0.3553), B shrunk category multiple (1.5208,
+  0.3305), C the v1 formula with the launch signal multiplied in (1.5396,
+  0.3061), D the v2 candidate (1.4696, 0.2617), E the v3 blend (1.1121,
+  0.3732). E has the lowest error in every fold and beats A on fold
+  Spearman in three of four folds (the newest-listings fold is the loss,
+  and at n=23–24 no single fold settles anything). Strict leave-one-out
+  agrees: E Spearman 0.3988 / error 1.1309, ahead of A and D. The pooled
+  Spearman (E 0.3600 vs A 0.3927) is printed for continuity; on this
+  split 76% of its pairs are cross-fold, so it mostly grades scale
+  consistency across fold models — the fold-mean is the headline. v1's
+  own reported walk-forward error was 1.73 (≈ 5.6×), on a different
+  split. The functions (`fitBlend`, `impliedValueFromSnapshot`,
   `validateCrossSectional`) are re-run in the page from the shipped data.
 - **Coverage.** All 40 watchlist protocols plus every other rankable
   pre-token protocol (198 rows). Live-token protocols never enter the

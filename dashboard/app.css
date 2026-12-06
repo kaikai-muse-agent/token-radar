@@ -28,6 +28,8 @@ tbody tr:hover { background: #131b24; }
 tbody tr.sel { background: #16222e; }
 td .wl { color: #f5b942; }
 td .pos { color: #3ddc97; } td .neg { color: #f26d6d; }
+.vbar { display: block; height: 4px; margin-top: 4px; background: #1f2a36; border-radius: 2px; overflow: hidden; }
+.vbar i { display: block; height: 100%; background: #3ddc97; border-radius: 2px; }
 td.name b { color: #fff; }
 .detail { margin-top: 18px; background: #10161d; border: 1px solid #2a4a3a; border-radius: 10px; padding: 16px 18px; }
 .detail h2 { margin: 0; font-size: 19px; color: #fff; }

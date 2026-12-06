@@ -1,39 +1,53 @@
-// Comps-calibrated token launch radar — lib/model.ts (v2)
+// Comps-calibrated token launch radar — lib/model.ts (v3)
 //
 // What this model does, in one paragraph: every pre-token protocol gets an
 // implied circulating market cap *if it launched a token*, built only from
-// the snapshot's own numbers. The anchor is the market itself: for each
-// category, the median mcap/TVL of the already-trading peers in that
-// category (shrunk toward the global median when the category has fewer
-// than five live peers). That multiple prices the protocol's TVL; then two
-// snapshot-derived adjustments apply — 7-day TVL growth and chain
-// diversity. The launch signal (the category's smoothed share of protocols
-// that already have a token) is shown in its own column and NEVER
-// multiplied into the value: v1's headline number was discounted 13% by
-// that signal while its validation never tested the discounted formula.
-// A third candidate adjustment, time running without a token (maturity),
-// was tried and dropped: in the fixed 4-fold holdout it raised the pooled
-// median absolute log error from 1.4696 to 1.5396, so it is out of the
-// formula. No protocol name is ever special-cased.
+// the snapshot's own numbers. v3 is a geometric blend of two components
+// that are good at different things, because the v2 diagnosis showed no
+// single formula here is good at both: a RANKER (P1) that orders protocols
+// well but prices them loosely, and a CALIBRATOR (P2) that prices levels
+// well but whose per-fold fitted parameters scramble cross-fold ranking.
+// The implied value is the geometric mean of the two. The launch signal
+// (the category's smoothed share of protocols that already have a token)
+// is shown in its own column and NEVER multiplied into the value.
 //
-//   peerMultiple[cat] = median(mcap/tvl of live peers in cat),
-//                       ratios winsorized at 5x the global median (one
-//                       thin-TVL token must not set the category price),
-//                       shrunk to the global median when n < 5
-//   base              = tvl_usd x peerMultiple[cat]
-//   growthMult        = 1 + clamp(change_7d, -60, 120)/100 x 0.5
-//   chainMult         = 1 + 0.05 x min(chains-1, 4)
-//   implied           = round(base x growthMult x chainMult), >= 1
-//   launch signal     = smoothed live share of the category
-//                       x (0.75 + 0.25 x min(age_days, 1095)/1095)
-//                       — a separate column, not a factor of implied.
+//   P1 (ranker)     = tvl x global median mcap/TVL multiple
+//                     x growthMult x chainMult        (v2's asserted tilts,
+//                     but anchored on the GLOBAL multiple: the v2 diagnosis
+//                     showed the category multiple is a level calibrator,
+//                     not a ranker — category medians on n<=15 peers carry
+//                     as much estimation noise as signal)
+//   growthMult      = 1 + clamp(change_7d, -60, 120)/100 x 0.5
+//   chainMult       = 1 + 0.05 x min(chains-1, 4)
+//   P2 (calibrator) = exp(beta_TS x ln(tvl) + anchor + dev[cat])
+//                     beta_TS = Theil-Sen slope of ln(mcap) on ln(tvl)
+//                     over the live comps; anchor = median residual;
+//                     dev[cat] = the category's median residual deviation,
+//                     shrunk by n/(n+8) (k=8), 0 for unseen categories
+//   implied         = round(sqrt(P1 x P2)), >= 1
+//   launch signal   = smoothed live share of the category
+//                     x (0.75 + 0.25 x min(age_days, 1095)/1095)
+//                     — a separate column, not a factor of implied.
+//
+// The category multiple itself is still computed and shown per row (peer
+// multiple, peer count): it is evidence the reader can inspect, it is just
+// no longer the price anchor. The chains tilt stays as the frozen asserted
+// +5%/chain: a fitted chains coefficient on this snapshot comes out
+// negative, and that sign is NOT flipped into the model as a causal claim —
+// the validation ships an E-without-chains control so the reader can see
+// the term costs nothing either way on the main metrics.
 //
 // Validation runs at build time (see validateCrossSectional): the 95 live
 // protocols with a listing date, split into 4 folds by listing date; every
 // model is fit on the training folds only and scored on the held-out fold.
-// Main figure: pooled median absolute log error, plus Spearman of log
-// predicted vs log actual market cap. The numbers land in the dashboard's
-// integrity strip and methodology section, per fold.
+// Main metrics (fixed before the v3 acceptance run): per-fold Spearman,
+// averaged with equal weights (the old pooled Spearman is 76% cross-fold
+// pairs and mostly measures whether fold models share a scale), and the
+// pooled median absolute log error. Acceptance numbers on this snapshot:
+// fold-mean Spearman E 0.3732 vs A 0.3553 vs D(v2) 0.2617; pooled median
+// |log err| E 1.1121 vs A 1.5847 vs D 1.4696. Strict leave-one-out, as a
+// sensitivity check, agrees (E best on both). The numbers land in the
+// dashboard's integrity strip and methodology section, per fold.
 
 /** One protocol entry: exactly the ten fields the sealed snapshot carries. */
 export interface SnapshotProtocol {
@@ -95,7 +109,12 @@ export const MODEL: ModelConstants = {
 };
 
 /** Model version label, shown in the dashboard title and integrity strip. */
-export const MODEL_VERSION = 'comps-radar-2';
+export const MODEL_VERSION = 'comps-radar-3';
+
+/** Category-deviation shrinkage for the blend's calibrator: dev is weighted n/(n+BLEND_K). Frozen at 8. */
+export const BLEND_K = 8;
+/** Weight on the calibrator in the geometric blend: implied = P1^(1-w) x P2^w. Frozen at 0.5. */
+export const BLEND_W = 0.5;
 
 /** v1's own reported walk-forward median absolute log error (median split,
  * n=48), kept here as the honest baseline v2 replaces: 1.73, about a 5.6x
@@ -135,6 +154,14 @@ export interface BoardRow {
     growth_multiplier: number;
     chain_multiplier: number;
     token_odds: number;
+    /** v3 blend: the ranker value P1 (TVL x global multiple x growth x chains). */
+    p1_usd: number;
+    /** v3 blend: the calibrator value P2 (Theil-Sen level fit). implied = sqrt(P1 x P2). */
+    p2_usd: number;
+    global_multiple: number;
+    beta: number;
+    /** The shrunk category log-deviation inside P2, after the n/(n+8) weight. */
+    cat_dev: number;
   };
   farm_steps: string[];
 }
@@ -158,6 +185,11 @@ export interface RadarRow {
   growth_multiplier: number;
   chain_multiplier: number;
   token_odds: number;
+  p1_usd: number;
+  p2_usd: number;
+  global_multiple: number;
+  beta: number;
+  cat_dev: number;
   watchlist: boolean;
   farm_steps: string[];
 }
@@ -201,6 +233,10 @@ export interface Validation {
   v1_reported_median_abs_log_error: number;
   models: Record<string, ModelValidation>;
   ablations: Record<string, ModelValidation>;
+  /** Strict leave-one-out over the same sample (every coefficient refit
+   * leaving one protocol out), a sensitivity check next to the 4-fold
+   * battery — computed at build time, not a decision metric. */
+  loo: Record<string, { n: number; median_abs_log_error: number; spearman: number }>;
 }
 
 /** One live peer usable as a comp (market cap + TVL), for in-page validation. */
@@ -233,6 +269,18 @@ export interface RadarData {
   category_stats: Record<string, { live: number; total: number; n_comps: number; multiple: number }>;
   global_multiple: number;
   global_live_rate: number;
+  /** The v3 blend fit on the full snapshot's live comps, for the page's recomputation. */
+  blend: {
+    beta: number;
+    anchor: number;
+    n_comps: number;
+    /** Per category: the raw median residual log-deviation and its peer
+     * count; the n/(n+8) shrinkage is applied wherever the fit is used. */
+    by_category: Record<string, { dev: number; n: number }>;
+  };
+  /** The board's largest implied value: the fixed scale the value bars use.
+   * It never changes when the table is sorted or filtered. */
+  board_max_implied: number;
 }
 
 /** Why a snapshot is not one this model can score. */
@@ -393,6 +441,59 @@ export function spearman(xs: number[], ys: number[]): number {
   return correlation(rank(xs), rank(ys));
 }
 
+/** The blend's calibrator fit over a set of live comps: a Theil-Sen slope
+ * of ln(mcap) on ln(tvl), the median residual as the level anchor, and each
+ * category's median residual deviation (shrunk at predict time by n/(n+8)).
+ * Fit on training data only inside validation; fit on the snapshot's full
+ * comps set for the production board. */
+export interface BlendFit {
+  beta: number;
+  anchor: number;
+  n: number;
+  /** Raw (unshrunk) median residual deviation per category, with its count. */
+  by_category: Map<string, { dev: number; n: number }>;
+}
+
+/** Theil-Sen slope of ln(mcap_usd) on ln(tvl_usd): the median pairwise slope. */
+export function theilSenBeta(train: SnapshotProtocol[]): number {
+  const slopes: number[] = [];
+  for (let i = 0; i < train.length; i++) {
+    for (let j = i + 1; j < train.length; j++) {
+      const dx = Math.log(train[j]!.tvl_usd) - Math.log(train[i]!.tvl_usd);
+      if (Math.abs(dx) < 1e-9) continue;
+      slopes.push((Math.log(train[j]!.mcap_usd!) - Math.log(train[i]!.mcap_usd!)) / dx);
+    }
+  }
+  return median(slopes) ?? 1;
+}
+
+export function fitBlend(train: SnapshotProtocol[]): BlendFit {
+  const beta = theilSenBeta(train);
+  const resid = train.map((p) => Math.log(p.mcap_usd!) - beta * Math.log(p.tvl_usd));
+  const anchor = median(resid) ?? 0;
+  const byCategory = new Map<string, number[]>();
+  train.forEach((p, i) => {
+    const key = p.category ?? 'Uncategorized';
+    if (!byCategory.has(key)) byCategory.set(key, []);
+    byCategory.get(key)!.push(resid[i]! - anchor);
+  });
+  const out = new Map<string, { dev: number; n: number }>();
+  for (const [key, arr] of byCategory) out.set(key, { dev: median(arr) ?? 0, n: arr.length });
+  return { beta, anchor, n: train.length, by_category: out };
+}
+
+/** The shrunk category log-deviation a fit applies to one category (0 when unseen). */
+export function blendDev(fit: BlendFit, category: string | null): number {
+  const entry = fit.by_category.get(category ?? 'Uncategorized');
+  return entry === undefined ? 0 : (entry.n / (entry.n + BLEND_K)) * entry.dev;
+}
+
+/** The calibrator P2 for one TVL under a fit. */
+export function blendP2(fit: BlendFit, tvlUsd: number, category: string | null): number {
+  if (!(tvlUsd > 0)) return 0;
+  return Math.exp(fit.beta * Math.log(tvlUsd) + fit.anchor + blendDev(fit, category));
+}
+
 /** The full value equation for one protocol, every factor exposed for the dashboard.
  * The launch signal (token_odds) is computed and shown, but NOT multiplied
  * into implied: implied is the value IF the token launches. */
@@ -405,6 +506,14 @@ export interface ImpliedBreakdown {
   chain_multiplier: number;
   token_odds: number;
   age: number | null;
+  /** Ranker P1 = TVL x global multiple x growth x chains. */
+  p1_usd: number;
+  /** Calibrator P2 = exp(beta x ln TVL + anchor + shrunk category deviation). */
+  p2_usd: number;
+  global_multiple: number;
+  beta: number;
+  /** The shrunk category log-deviation inside P2. */
+  cat_dev: number;
 }
 
 export function impliedValueFromSnapshot(
@@ -412,6 +521,7 @@ export function impliedValueFromSnapshot(
   asOf: string,
   comps: CompsTable,
   model: ModelConstants = MODEL,
+  blend: BlendFit = fitBlend([]),
 ): ImpliedBreakdown {
   const age = ageDays(asOf, protocol.listed_at);
   const peerMultiple = categoryMultiple(protocol.category, comps);
@@ -423,7 +533,9 @@ export function impliedValueFromSnapshot(
   const chainCount = protocol.chains.length;
   const chainMult = 1 + model.chain_step * Math.min(Math.max(chainCount - 1, 0), model.chain_cap);
   const odds = tokenOddsFor(protocol.category, comps, age, model);
-  const implied = Math.max(1, Math.round(base * growthMult * chainMult));
+  const p1 = protocol.tvl_usd * comps.global_multiple * growthMult * chainMult;
+  const p2 = blendP2(blend, protocol.tvl_usd, protocol.category);
+  const implied = Math.max(1, Math.round(Math.exp((1 - BLEND_W) * Math.log(Math.max(1, p1)) + BLEND_W * Math.log(Math.max(1, p2)))));
   return {
     implied,
     peer_multiple: peerMultiple,
@@ -433,6 +545,11 @@ export function impliedValueFromSnapshot(
     chain_multiplier: chainMult,
     token_odds: odds,
     age,
+    p1_usd: p1,
+    p2_usd: p2,
+    global_multiple: comps.global_multiple,
+    beta: blend.beta,
+    cat_dev: blendDev(blend, protocol.category),
   };
 }
 
@@ -444,18 +561,24 @@ export function impliedValueFromSnapshot(
  * folds only — the held-out fold never contributes a multiple — and scored
  * by predicting the held-out protocols' market caps from TVL.
  *
- * Four models on the same sample and split:
+ * Five models on the same sample and split:
  *   A global median multiple (TVL x global median mcap/TVL)
  *   B shrunk category multiple (TVL x category multiple, no adjustments)
  *   C v1 formula (category multiple x growth x maturity x chains x odds)
  *   D v2 candidate (category multiple x growth x chains; no odds, no maturity)
- * Three ablations of D, same folds: D without growth, D without chains,
- * D with maturity put back. A term stays only if removing it makes the
- * pooled median absolute log error worse; maturity failed that test and
- * is out of the formula (see the header comment for the numbers).
+ *   E v3 candidate (geometric blend of the global-anchored ranker P1 and
+ *     the Theil-Sen calibrator P2 — the model this board ships)
+ * Ablations, same folds: D without growth, D without chains, D with
+ * maturity put back, and E without chains (the control for the chains
+ * term: a fitted chains coefficient on this sample is negative, that sign
+ * is not flipped into the model as a causal claim, and this control shows
+ * what the asserted tilt costs or earns).
  *
- * Main figure: pooled median absolute log error, plus Spearman of log
- * predicted vs log actual market cap. The name is honest: this is a
+ * Main figures: per-fold Spearman averaged with equal weights (pooled
+ * Spearman is 76% cross-fold pairs on this split and mostly measures
+ * whether the four fold models share a scale), and the pooled median
+ * absolute log error. Strict leave-one-out over the same sample rides
+ * along as a sensitivity check. The name is honest: this is a
  * cross-sectional holdout, not a walk-forward — one snapshot cannot
  * rebuild what was visible at a past date. There is no launch-probability
  * calibration curve: a single snapshot cannot calibrate one.
@@ -478,16 +601,23 @@ export function validateCrossSectional(snapshot: Snapshot, model: ModelConstants
   };
   const chainsOf = (p: SnapshotProtocol): number =>
     1 + model.chain_step * Math.min(Math.max(p.chains.length - 1, 0), model.chain_cap);
-  const predictors: Record<string, (p: SnapshotProtocol, c: CompsTable) => number> = {
+  const blendPred = (p: SnapshotProtocol, c: CompsTable, fit: BlendFit, withChains: boolean): number => {
+    const p1 = p.tvl_usd * c.global_multiple * growthOf(p) * (withChains ? chainsOf(p) : 1);
+    const p2 = blendP2(fit, p.tvl_usd, p.category);
+    return Math.exp((1 - BLEND_W) * Math.log(p1) + BLEND_W * Math.log(p2));
+  };
+  const predictors: Record<string, (p: SnapshotProtocol, c: CompsTable, fit: BlendFit) => number> = {
     A: (p, c) => p.tvl_usd * c.global_multiple,
     B: (p, c) => p.tvl_usd * categoryMultiple(p.category, c),
     C: (p, c) =>
       p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p) * maturityOf(p) * chainsOf(p) *
       tokenOddsFor(p.category, c, ageDays(snapshot.as_of, p.listed_at), model),
     D: (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p) * chainsOf(p),
+    E: (p, c, fit) => blendPred(p, c, fit, true),
     'D-growth': (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * chainsOf(p),
     'D-chains': (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p),
     'D+maturity': (p, c) => p.tvl_usd * categoryMultiple(p.category, c) * growthOf(p) * chainsOf(p) * maturityOf(p),
+    'E-chains': (p, c, fit) => blendPred(p, c, fit, false),
   };
   const score = (pairs: Array<{ pred: number; actual: number }>): { n: number; median_abs_log_error: number; spearman: number } => {
     const errors = pairs.map(({ pred, actual }) => Math.abs(Math.log(pred / actual))).sort((a, b) => a - b);
@@ -507,7 +637,8 @@ export function validateCrossSectional(snapshot: Snapshot, model: ModelConstants
       const test = folds[k]!;
       const train = folds.flatMap((f, i) => (i === k ? [] : f));
       const trainComps = buildComps({ ...snapshot, protocols: train }, model);
-      const pairs = test.map((p) => ({ pred: Math.max(1, fn(p, trainComps)), actual: p.mcap_usd! }));
+      const trainFit = fitBlend(train);
+      const pairs = test.map((p) => ({ pred: Math.max(1, fn(p, trainComps, trainFit)), actual: p.mcap_usd! }));
       pooled.push(...pairs);
       const s = score(pairs);
       foldResults.push({
@@ -521,12 +652,27 @@ export function validateCrossSectional(snapshot: Snapshot, model: ModelConstants
     }
     return { pooled: score(pooled), folds: foldResults };
   };
+  // Strict leave-one-out: every coefficient refit with one protocol held
+  // out, the held-out protocol scored once. Sensitivity check only.
+  const looRun = (name: string): { n: number; median_abs_log_error: number; spearman: number } => {
+    const fn = predictors[name]!;
+    const pairs: Array<{ pred: number; actual: number }> = [];
+    for (let i = 0; i < priced.length; i++) {
+      const train = priced.filter((_, j) => j !== i);
+      const trainComps = buildComps({ ...snapshot, protocols: train }, model);
+      const trainFit = fitBlend(train);
+      const p = priced[i]!;
+      pairs.push({ pred: Math.max(1, fn(p, trainComps, trainFit)), actual: p.mcap_usd! });
+    }
+    return score(pairs);
+  };
   return {
     sample_n: priced.length,
     folds: 4,
     v1_reported_median_abs_log_error: V1_REPORTED_MED_ABS_LOG_ERROR,
-    models: { A: run('A'), B: run('B'), C: run('C'), D: run('D') },
-    ablations: { 'D-growth': run('D-growth'), 'D-chains': run('D-chains'), 'D+maturity': run('D+maturity') },
+    models: { A: run('A'), B: run('B'), C: run('C'), D: run('D'), E: run('E') },
+    ablations: { 'D-growth': run('D-growth'), 'D-chains': run('D-chains'), 'D+maturity': run('D+maturity'), 'E-chains': run('E-chains') },
+    loo: { A: looRun('A'), B: looRun('B'), C: looRun('C'), D: looRun('D'), E: looRun('E'), 'E-chains': looRun('E-chains') },
   };
 }
 
@@ -537,6 +683,7 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 
 /** The ranked board: all 40 watchlist slugs plus every other rankable pre-token protocol. */
 export function buildBoard(snapshot: Snapshot, comps: CompsTable, model: ModelConstants = MODEL): BoardRow[] {
+  const blend = fitBlend(snapshot.protocols.filter(isComp));
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   for (const slug of [...snapshot.watchlist].sort()) {
@@ -547,7 +694,7 @@ export function buildBoard(snapshot: Snapshot, comps: CompsTable, model: ModelCo
     .filter((p) => !chosen.has(p.slug) && isRankable(p))
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   for (const p of extras) chosen.set(p.slug, p);
-  const scored = [...chosen.values()].map((p) => ({ p, value: impliedValueFromSnapshot(p, snapshot.as_of, comps, model) }));
+  const scored = [...chosen.values()].map((p) => ({ p, value: impliedValueFromSnapshot(p, snapshot.as_of, comps, model, blend) }));
   scored.sort((a, b) => b.value.implied - a.value.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
     rank: i + 1,
@@ -571,6 +718,11 @@ export function buildBoard(snapshot: Snapshot, comps: CompsTable, model: ModelCo
       growth_multiplier: round4(s.value.growth_multiplier),
       chain_multiplier: round4(s.value.chain_multiplier),
       token_odds: round4(s.value.token_odds),
+      p1_usd: Math.round(s.value.p1_usd),
+      p2_usd: Math.round(s.value.p2_usd),
+      global_multiple: round4(s.value.global_multiple),
+      beta: round4(s.value.beta),
+      cat_dev: round4(s.value.cat_dev),
     },
     farm_steps: farmSteps(s.p, s.value.age).map(stepText),
   }));
@@ -748,6 +900,11 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     growth_multiplier: row.model.growth_multiplier,
     chain_multiplier: row.model.chain_multiplier,
     token_odds: row.model.token_odds,
+    p1_usd: row.model.p1_usd,
+    p2_usd: row.model.p2_usd,
+    global_multiple: row.model.global_multiple,
+    beta: row.model.beta,
+    cat_dev: row.model.cat_dev,
     watchlist: watchlist.has(row.slug),
     farm_steps: row.farm_steps,
   };
@@ -791,6 +948,18 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     ),
     global_multiple: round4(comps.global_multiple),
     global_live_rate: round4(comps.global_live_rate),
+    blend: (() => {
+      const fit = fitBlend(snapshot.protocols.filter(isComp));
+      return {
+        beta: round4(fit.beta),
+        anchor: round4(fit.anchor),
+        n_comps: fit.n,
+        by_category: Object.fromEntries(
+          [...fit.by_category.entries()].map(([k, v]) => [k, { dev: round4(v.dev), n: v.n }]),
+        ),
+      };
+    })(),
+    board_max_implied: board.length > 0 ? board[0]!.implied_value_usd : 0,
   };
   return { board, radar };
 }

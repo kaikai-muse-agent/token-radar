@@ -3,20 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TOKEN RADAR · comps-radar-2 · pre-token launch radar</title>
+<title>TOKEN RADAR · comps-radar-3 · pre-token launch radar</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="top">
   <div class="brand"><span class="dot"></span>TOKEN&nbsp;RADAR</div>
-  <div class="model" id="modelLine">comps-radar-2 · category comps from live-token peers · launch signal kept out of the value</div>
+  <div class="model" id="modelLine">comps-radar-3 · geometric blend of a comps ranker and a Theil-Sen calibrator · launch signal kept out of the value</div>
 </header>
 
 <section class="strip" id="strip" aria-label="integrity strip">
   <div><span class="k">SNAPSHOT</span><span id="sAsOf">—</span></div>
   <div><span class="k">SOURCE</span><span id="sSource">—</span></div>
   <div><span class="k">MODEL</span><span id="sModel">—</span></div>
-  <div><span class="k">HOLDOUT · v2</span><span id="sHold">—</span></div>
+  <div><span class="k">HOLDOUT · v3</span><span id="sHold">—</span></div>
   <div><span class="k">BASELINES</span><span id="sBase">—</span></div>
   <div><span class="k">ROWS</span><span id="sRows">—</span></div>
   <div><span class="k">WATCHLIST</span><span id="sWatch">—</span></div>
@@ -77,15 +77,16 @@
 
   <section class="method">
     <h2>Methodology — how the radar prices a token that does not exist yet</h2>
-    <p><b>Comps first.</b> For each category, take the live-token peers and compute the median of market-cap / TVL. That multiple is the market's own price for one dollar of TVL in this category. Each peer ratio is winsorized at 5× the global median, so one thin-TVL token with a giant market cap cannot set its whole category's price, and categories with fewer than five live peers are shrunk toward the global median: <code>multiple = (n × category median + (5 − n) × global median) / 5</code>. The board shows each row's peer count next to its value, so a value built on one peer reads as thin.</p>
-    <p><b>Then two snapshot-only adjustments.</b> <code>implied circ. mcap (if launched) = TVL × peerMultiple × growth × chains</code>, where growth is the 7-day TVL change clamped to −60…+120% at half weight and chains adds 5% per extra chain up to four. Every factor is computed from the snapshot alone; no protocol name is ever special-cased.</p>
-    <p><b>The launch signal is not in the value.</b> The board's <i>Launch signal</i> column is the category's smoothed share of protocols that already have a token, tilted by age. It answers a different question — how often this kind of protocol has launched at all — so it is shown beside the value, never multiplied into it. v1 multiplied it in: its headline number was discounted by that signal while its validation never tested the discounted formula. That is fixed here.</p>
-    <h3>Cross-sectional holdout — the same sample, the same four folds, four models</h3>
-    <p>Fixed sample: the 95 live protocols that carry a listing date. Fixed split: 4 folds by listing-date quartile; every model is fit on the training folds only and scored on the held-out fold. Main figure: pooled median absolute log error (a typical factor error of e<sup>1.47</sup> ≈ 4.4×), plus Spearman of log predicted vs log actual market cap. This is a cross-sectional holdout, not a walk-forward: one snapshot cannot rebuild what was visible at a past date, so the old name is retired. There is no launch-probability calibration curve: a single snapshot cannot calibrate one.</p>
-    <table class="val"><thead><tr><th>Model</th><th>Fold 1</th><th>Fold 2</th><th>Fold 3</th><th>Fold 4</th><th>Pooled med|log err|</th><th>Pooled Spearman</th></tr></thead><tbody id="vModels"></tbody></table>
+    <p><b>Two components, because each fails differently.</b> v3 is a geometric blend, <code>implied circ. mcap (if launched) = √(P1 × P2)</code>. <b>P1, the ranker</b>: <code>TVL × globalMultiple × growth × chains</code> — the global median market-cap/TVL of all live comps, tilted by the 7-day TVL change (clamped to −60…+120% at half weight) and by chain count (5% per extra chain, up to four). <b>P2, the calibrator</b>: <code>exp(β × ln TVL + anchor + dev[category])</code>, a Theil–Sen regression of log market cap on log TVL over the live comps, with each category's median residual deviation shrunk by <code>n/(n+8)</code> before it may move a price. The blend gives each component half the log-vote: the ranker orders, the calibrator levels, and neither one's failure mode prices a row alone.</p>
+    <p><b>Why the category multiple no longer anchors the price.</b> v2 priced from each category's own median multiple. The v3 diagnosis took that apart on the same folds: inside a category the multiple is a constant, so it can only reorder <i>between</i> categories — and with 13 of 34 categories holding two or fewer live peers (and the biggest, Lending, only 15), the median's own estimation noise is the same size as the true between-category differences. Half the reordering it did was noise: adding it to the global anchor dropped fold Spearman from A's line toward 0.26–0.33 while improving price levels. So in v3 the category still speaks — through P2's shrunk residual deviation, weighted by how many peers back it — and the per-row peer multiple and peer count stay on the board as evidence, so a value resting on one peer reads as thin.</p>
+    <p><b>The launch signal is not in the value.</b> The board's <i>Launch signal</i> column is the category's smoothed share of protocols that already have a token, tilted by age. It answers a different question — how often this kind of protocol has launched at all — so it is shown beside the value, never multiplied into it. v1 multiplied it in: its headline number was discounted by that signal while its validation never tested the discounted formula. That stays fixed.</p>
+    <p><b>The bar under each value</b> is scaled to the board's largest implied value, a fixed constant in the dataset. It does not rescale when the table is sorted or filtered — bars stay comparable under every sort (v2's bars rescaled with the view; that is fixed here).</p>
+    <h3>Cross-sectional holdout — the same sample, the same four folds, five models</h3>
+    <p>Fixed sample: the 95 live protocols that carry a listing date. Fixed split: 4 folds by listing-date quartile; every model is fit on the training folds only and scored on the held-out fold. Main figures: per-fold Spearman averaged with equal weights, and pooled median absolute log error (E's 1.1121 is a typical factor error of e<sup>1.11</sup> ≈ 3.0×). The pooled Spearman is printed for continuity with v2's report; on this split 76% of its pairs are cross-fold, so it mostly measures whether four separately fit fold models share a scale — the fold-mean is the ranking headline. This is a cross-sectional holdout, not a walk-forward: one snapshot cannot rebuild what was visible at a past date. There is no launch-probability calibration curve: a single snapshot cannot calibrate one.</p>
+    <table class="val"><thead><tr><th>Model</th><th>Fold 1</th><th>Fold 2</th><th>Fold 3</th><th>Fold 4</th><th>Pooled med|log err|</th><th>Fold-mean Spearman</th><th>Pooled Spearman</th></tr></thead><tbody id="vModels"></tbody></table>
     <p id="vVerdict">—</p>
-    <h3>Ablations — each term earns its place, or leaves</h3>
-    <p>Growth, chains and maturity were each removed in turn on the same folds. Removing growth worsened the pooled error (1.4696 → 1.5074), removing chains worsened it (1.4696 → 1.5164) — both stay. Putting maturity back worsened it (1.4696 → 1.5396) — maturity is out of the formula.</p>
+    <h3>Ablations and controls — each term earns its place, or leaves</h3>
+    <p>On v2's formula, removing growth worsened the pooled error (1.4696 → 1.5074), removing chains worsened it (1.4696 → 1.5164), and putting maturity back worsened it (1.4696 → 1.5396) — growth and chains stayed, maturity is out. For the blend, the control that matters is E without chains: a chains coefficient <i>fitted</i> on this sample comes out negative, and that sign was deliberately not flipped into the model as a causal claim; the frozen candidate keeps the asserted tilt, and the control row below shows it costs nothing either way on the main metrics.</p>
     <table class="val"><thead><tr><th>Variant</th><th>Pooled med|log err|</th><th>Pooled Spearman</th><th>Verdict</th></tr></thead><tbody id="vAbl"></tbody></table>
     <p><b>What v1 reported.</b> v1's walk-forward median absolute log error was 1.73 (≈ 5.6× typical error, median split, n=48). It is shown here as the number v2 replaces, on a different split — not as a like-for-like comparison.</p>
     <p><b>Farm plans.</b> Each plan is built from the protocol's category, chain, TVL and age, and budgets four quantities in four separate steps: capital by TVL ($50 / $100 / $150 / $250), gas spend costed on the protocol's own chain (estimates, not live quotes), active time (one qualifying action a week, 10 minutes), and hold days by age (30 / 45 / 60). Gas figures are estimates.</p>

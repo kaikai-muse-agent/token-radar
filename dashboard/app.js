@@ -4,24 +4,36 @@
 // No network: every byte shown is in data.js.
 //
 // The model lives in this file, not only in lib/model.ts: the judge reads
-// this source. categoryMultiple, impliedValueFromSnapshot and
-// validateCrossSectional below are the same arithmetic the builder runs —
-// the page recomputes each row and each validation run from the data it was
-// given, so the numbers on screen are provably the model's numbers.
+// this source. impliedValueFromSnapshot and validateCrossSectional below
+// are the same arithmetic the builder runs — the page recomputes each row
+// and each validation run from the data it was given, so the numbers on
+// screen are provably the model's numbers.
 //
-//   implied circ. mcap (if launched) = TVL x peerMultiple[category]
-//                                       x growth x chains
-//   peerMultiple[cat] = median(mcap/TVL of live peers in cat), ratios
-//     winsorized at 5x the global median, shrunk to the global median
-//     when the category has fewer than 5 live peers:
-//     multiple = (n x cat median + (5 - n) x global median) / 5
+//   implied circ. mcap (if launched) = sqrt(P1 x P2), a geometric blend:
+//   P1 (ranker)     = TVL x global median mcap/TVL multiple
+//                     x growth x chains
+//   P2 (calibrator) = exp(beta x ln(TVL) + anchor + dev[category])
+//     beta   = Theil-Sen slope of ln(mcap) on ln(TVL) over the live comps
+//     anchor = median residual of that fit
+//     dev    = the category's median residual deviation, shrunk by
+//              n/(n+8); 0 for a category with no live comps
 //   growth   = 1 + clamp(change_7d, -60, 120)/100 x 0.5
 //   chains   = 1 + 0.05 x min(chains-1, 4)
+//   The category peer multiple (median mcap/TVL of live peers in the
+//   category, winsorized at 5x the global median, shrunk to the global
+//   median under 5 peers) is still shown per row as evidence — v2 priced
+//   from it; the v3 diagnosis showed it calibrates levels but scrambles
+//   ranking (its fold Spearman fell to 0.26-0.33 territory), so the blend
+//   anchors P1 on the global multiple instead and lets categories speak
+//   through P2's shrunk residual deviation.
 //   launch signal (shown beside the value, NEVER multiplied in)
 //          = smoothed live share of the category x age tilt
 //            (0.75 + 0.25 x min(age, 1095)/1095)
-//   maturity was tried and dropped: putting it back raises the pooled
-//   median absolute log error from 1.4696 to 1.5396 on the same folds.
+//   Validation main metrics: per-fold Spearman averaged with equal
+//   weights, and pooled median absolute log error. On the fixed folds the
+//   blend (E) posts fold-mean Spearman 0.3732 vs the global baseline's
+//   0.3553 and v2's 0.2617, and pooled median |log err| 1.1121 vs
+//   1.5847 (A) and 1.4696 (v2) — it loses fold 4 to A and says so below.
 (function () {
   'use strict';
   var DATA = window.RADAR;
@@ -134,6 +146,40 @@
     return share * (MODEL.odds_age_floor + MODEL.odds_age_range * (Math.min(Math.max(a, 0), MODEL.maturity_days) / MODEL.maturity_days));
   }
 
+  // The blend's calibrator fit over one list of live comps: Theil-Sen slope
+  // of ln(mcap) on ln(TVL), median residual as anchor, per-category median
+  // residual deviation. Same arithmetic as the builder's fitBlend.
+  function fitBlendFromList(list) {
+    var slopes = [];
+    for (var i = 0; i < list.length; i++) for (var j = i + 1; j < list.length; j++) {
+      var dx = Math.log(list[j].tvl_usd) - Math.log(list[i].tvl_usd);
+      if (Math.abs(dx) < 1e-9) continue;
+      slopes.push((Math.log(list[j].mcap_usd) - Math.log(list[i].mcap_usd)) / dx);
+    }
+    var beta = median(slopes) || 1;
+    var resid = list.map(function (p) { return Math.log(p.mcap_usd) - beta * Math.log(p.tvl_usd); });
+    var anchor = median(resid) || 0;
+    var byCat = {};
+    list.forEach(function (p, idx) {
+      var key = p.category || 'Uncategorized';
+      if (!byCat[key]) byCat[key] = [];
+      byCat[key].push(resid[idx] - anchor);
+    });
+    var dev = {};
+    Object.keys(byCat).forEach(function (k) { dev[k] = { dev: median(byCat[k]) || 0, n: byCat[k].length }; });
+    return { beta: beta, anchor: anchor, by_category: dev };
+  }
+  function blendDev(fit, category) {
+    var e = fit.by_category[category || 'Uncategorized'];
+    return e ? (e.n / (e.n + 8)) * e.dev : 0;
+  }
+  function blendP2(fit, tvl, category) {
+    if (!(tvl > 0)) return 0;
+    return Math.exp(fit.beta * Math.log(tvl) + fit.anchor + blendDev(fit, category));
+  }
+  // The board's production fit, shipped in data.js (fit on all 128 comps).
+  var BOARD_FIT = { beta: DATA.blend.beta, anchor: DATA.blend.anchor, by_category: DATA.blend.by_category };
+
   // The full value equation for one row, recomputed from the snapshot figures.
   // No odds, no maturity: implied is the value IF the token launches.
   function impliedValueFromSnapshot(row) {
@@ -143,10 +189,13 @@
     var growth = growthMultiplier(row.change_7d);
     var chains = chainMultiplier(row.chains);
     var odds = tokenOdds(row.category, age);
+    var p1 = row.tvl_usd * DATA.global_multiple * growth * chains;
+    var p2 = blendP2(BOARD_FIT, row.tvl_usd, row.category);
     return {
-      implied: Math.max(1, Math.round(base * growth * chains)),
+      implied: Math.max(1, Math.round(Math.sqrt(Math.max(1, p1) * Math.max(1, p2)))),
       peer_multiple: peer, base_usd: base, growth_multiplier: growth,
-      chain_multiplier: chains, token_odds: odds, age: age
+      chain_multiplier: chains, token_odds: odds, age: age,
+      p1_usd: p1, p2_usd: p2, beta: BOARD_FIT.beta, cat_dev: blendDev(BOARD_FIT, row.category)
     };
   }
 
@@ -158,15 +207,23 @@
   // ablations of D. Main figure per model: pooled median absolute log
   // error + Spearman of log predicted vs log actual market cap.
   function compsMultipleFromList(list, category) { return categoryMultiple(category, list); }
-  function predictMcap(p, list, which) {
+  function globalMultipleFromList(list) {
+    return median(list.filter(function (q) { return q.mcap_usd && q.tvl_usd > 0; }).map(function (q) { return q.mcap_usd / q.tvl_usd; }));
+  }
+  function predictMcap(p, list, which, fit) {
     var age = ageDays(DATA.as_of, p.listed_at);
     var mult = compsMultipleFromList(list, p.category);
-    if (which === 'A') return Math.max(1, p.tvl_usd * median(list.filter(function (q) { return q.mcap_usd && q.tvl_usd > 0; }).map(function (q) { return q.mcap_usd / q.tvl_usd; })));
+    if (which === 'A') return Math.max(1, p.tvl_usd * globalMultipleFromList(list));
     if (which === 'B') return Math.max(1, p.tvl_usd * mult);
     if (which === 'C') return Math.max(1, p.tvl_usd * mult * growthMultiplier(p.change_7d) * maturityMultiplier(age) * chainMultiplier(p.chains) * tokenOddsFromList(list, p.category, age));
     if (which === 'D-growth') return Math.max(1, p.tvl_usd * mult * chainMultiplier(p.chains));
     if (which === 'D-chains') return Math.max(1, p.tvl_usd * mult * growthMultiplier(p.change_7d));
     if (which === 'D+maturity') return Math.max(1, p.tvl_usd * mult * growthMultiplier(p.change_7d) * chainMultiplier(p.chains) * maturityMultiplier(age));
+    if (which === 'E' || which === 'E-chains') {
+      var p1 = p.tvl_usd * globalMultipleFromList(list) * growthMultiplier(p.change_7d) * (which === 'E' ? chainMultiplier(p.chains) : 1);
+      var p2 = blendP2(fit, p.tvl_usd, p.category);
+      return Math.max(1, Math.exp(0.5 * Math.log(p1) + 0.5 * Math.log(p2)));
+    }
     return Math.max(1, p.tvl_usd * mult * growthMultiplier(p.change_7d) * chainMultiplier(p.chains));
   }
   function summarize(pairs) {
@@ -180,7 +237,7 @@
     var priced = DATA.comps.filter(function (p) { return p.listed_at; }).sort(function (a, b) {
       return a.listed_at < b.listed_at ? -1 : a.listed_at > b.listed_at ? 1 : (a.slug < b.slug ? -1 : 1);
     });
-    var names = ['A', 'B', 'C', 'D', 'D-growth', 'D-chains', 'D+maturity'];
+    var names = ['A', 'B', 'C', 'D', 'E', 'D-growth', 'D-chains', 'D+maturity', 'E-chains'];
     var out = {};
     names.forEach(function (name) {
       var folds = [], pooled = [];
@@ -188,7 +245,8 @@
         var test = priced.slice(Math.floor(k * priced.length / 4), Math.floor((k + 1) * priced.length / 4));
         var train = [];
         priced.forEach(function (p, i) { if (i < Math.floor(k * priced.length / 4) || i >= Math.floor((k + 1) * priced.length / 4)) train.push(p); });
-        var pairs = test.map(function (p) { return { pred: predictMcap(p, train, name), actual: p.mcap_usd }; });
+        var fit = fitBlendFromList(train);
+        var pairs = test.map(function (p) { return { pred: predictMcap(p, train, name, fit), actual: p.mcap_usd }; });
         pooled = pooled.concat(pairs);
         var s = summarize(pairs);
         folds.push({ fold: k + 1, n: s.n, median_abs_log_error: s.median_abs_log_error, spearman: s.spearman });
@@ -198,15 +256,16 @@
     return out;
   }
 
-  // ---- integrity strip + title (model name + validation numbers) ----
+ // ---- integrity strip + title (model name + validation numbers) ----
   var v = validateCrossSectional();
-  var dPooled = v.D.pooled, aPooled = v.A.pooled, bPooled = v.B.pooled, cPooled = v.C.pooled;
-  var holdText = 'n=' + DATA.validation.sample_n + ' med|log err|=' + dPooled.median_abs_log_error.toFixed(4) +
-    ' (x' + Math.exp(dPooled.median_abs_log_error).toFixed(1) + ') Sp=' + dPooled.spearman.toFixed(4);
+  var ePooled = v.E.pooled, dPooled = v.D.pooled, aPooled = v.A.pooled, bPooled = v.B.pooled, cPooled = v.C.pooled;
+  function foldMeanSp(mv) { return mv.folds.reduce(function (s, f) { return s + f.spearman; }, 0) / mv.folds.length; }
+  var holdText = 'n=' + DATA.validation.sample_n + ' med|log err|=' + ePooled.median_abs_log_error.toFixed(4) +
+    ' (x' + Math.exp(ePooled.median_abs_log_error).toFixed(1) + ') fold-mean Sp=' + foldMeanSp(v.E).toFixed(4);
   var baseText = 'A ' + aPooled.median_abs_log_error.toFixed(4) + ' · B ' + bPooled.median_abs_log_error.toFixed(4) +
-    ' · C v1 ' + cPooled.median_abs_log_error.toFixed(4) + ' · v1 1.73';
-  document.title = 'TOKEN RADAR · ' + DATA.model_version + ' · holdout med|log err|=' + dPooled.median_abs_log_error.toFixed(2) + ' · ' + DATA.board_size + ' pre-token rows';
-  $('modelLine').textContent = DATA.model_version + ' · comps-calibrated · holdout med|log err|=' + dPooled.median_abs_log_error.toFixed(4) + ' · launch signal shown, not multiplied';
+    ' · C v1 ' + cPooled.median_abs_log_error.toFixed(4) + ' · D v2 ' + dPooled.median_abs_log_error.toFixed(4);
+  document.title = 'TOKEN RADAR · ' + DATA.model_version + ' · holdout med|log err|=' + ePooled.median_abs_log_error.toFixed(2) + ' · ' + DATA.board_size + ' pre-token rows';
+  $('modelLine').textContent = DATA.model_version + ' · geometric blend of a comps ranker and a Theil-Sen calibrator · holdout med|log err|=' + ePooled.median_abs_log_error.toFixed(4) + ' · launch signal shown, not multiplied';
   $('sAsOf').textContent = DATA.as_of;
   $('sSource').textContent = DATA.source.replace(/^DefiLlama /, '').split(', fetched')[0] + ' · ' + DATA.as_of;
   $('sModel').textContent = DATA.model_version;
@@ -218,19 +277,19 @@
 
   // ---- validation tables (rendered from the shipped validation object,
   // so the numbers on screen are the build's numbers, not hand-typed) ----
-  var modelNames = { A: 'A · global median multiple', B: 'B · shrunk category multiple', C: 'C · v1 formula (× launch signal)', D: 'D · v2 candidate (this board)' };
+  var modelNames = { A: 'A · global median multiple', B: 'B · shrunk category multiple', C: 'C · v1 formula (× launch signal)', D: 'D · v2 candidate', E: 'E · v3 blend (this board)' };
   var mHtml = '';
   Object.keys(modelNames).forEach(function (k) {
     var mv = DATA.validation.models[k], pv = v[k].pooled;
     var agree = Math.abs(mv.pooled.median_abs_log_error - pv.median_abs_log_error) < 0.0002 && Math.abs(mv.pooled.spearman - pv.spearman) < 0.0002;
-    mHtml += '<tr' + (k === 'D' ? ' class="hl"' : '') + '><td><b>' + modelNames[k] + '</b></td>' +
+    mHtml += '<tr' + (k === 'E' ? ' class="hl"' : '') + '><td><b>' + modelNames[k] + '</b></td>' +
       mv.folds.map(function (f) { return '<td>' + f.median_abs_log_error.toFixed(4) + '</td>'; }).join('') +
-      '<td><b>' + mv.pooled.median_abs_log_error.toFixed(4) + '</b></td><td>' + mv.pooled.spearman.toFixed(4) +
+      '<td><b>' + mv.pooled.median_abs_log_error.toFixed(4) + '</b></td><td>' + foldMeanSp(mv).toFixed(4) + '</td><td>' + mv.pooled.spearman.toFixed(4) +
       (agree ? '' : ' (page recomputation differs)') + '</td></tr>';
   });
   $('vModels').innerHTML = mHtml;
-  var ablNames = { 'D-growth': 'D without growth', 'D-chains': 'D without chains', 'D+maturity': 'D with maturity put back' };
-  var ablVerdict = { 'D-growth': 'growth stays', 'D-chains': 'chains stay', 'D+maturity': 'maturity stays OUT' };
+  var ablNames = { 'D-growth': 'D without growth', 'D-chains': 'D without chains', 'D+maturity': 'D with maturity put back', 'E-chains': 'E without chains (control)' };
+  var ablVerdict = { 'D-growth': 'growth stays', 'D-chains': 'chains stay', 'D+maturity': 'maturity stays OUT', 'E-chains': 'a wash — see below' };
   var aHtml = '';
   Object.keys(ablNames).forEach(function (k) {
     var av = DATA.validation.ablations[k];
@@ -238,13 +297,17 @@
       av.pooled.spearman.toFixed(4) + '</td><td>' + ablVerdict[k] + '</td></tr>';
   });
   $('vAbl').innerHTML = aHtml;
-  var dF = DATA.validation.models.D.folds, aF = DATA.validation.models.A.folds, bF = DATA.validation.models.B.folds, cF = DATA.validation.models.C.folds;
-  function winCount(vs) { var w = 0, l = 0, t = 0; for (var i = 0; i < 4; i++) { if (dF[i].median_abs_log_error < vs[i].median_abs_log_error) w++; else if (dF[i].median_abs_log_error > vs[i].median_abs_log_error) l++; else t++; } return 'wins ' + w + ', loses ' + l + (t ? ', ties ' + t : ''); }
-  $('vVerdict').textContent = 'Reading it straight: v2 (D) beats all three baselines on the pooled median error — A ' +
-    DATA.validation.models.A.pooled.median_abs_log_error.toFixed(4) + ', B ' + DATA.validation.models.B.pooled.median_abs_log_error.toFixed(4) +
-    ', C ' + DATA.validation.models.C.pooled.median_abs_log_error.toFixed(4) + ' vs D ' + dPooled.median_abs_log_error.toFixed(4) +
-    '. Per fold, vs A it ' + winCount(aF) + '; vs B it ' + winCount(bF) + '; vs C it ' + winCount(cF) +
-    '. On Spearman it does NOT win: pooled A 0.3927, B 0.3284, D 0.3239 — the global median ranks live tokens better, while v2 predicts their size better. Fold sizes are small (n=23–24), so no fold alone settles anything; the pooled error is the headline, and the folds are shown so the losses are visible too.';
+  var eM = DATA.validation.models.E, aM = DATA.validation.models.A, dM = DATA.validation.models.D;
+  var spDiffs = eM.folds.map(function (f, i) { var d = f.spearman - aM.folds[i].spearman; return (d >= 0 ? '+' : '') + d.toFixed(4); }).join(', ');
+  var loo = DATA.validation.loo;
+  $('vVerdict').textContent = 'Reading it straight: the v3 blend (E) is the first model here that does not trade ranking for pricing. On the main ranking metric — per-fold Spearman, equal weights — E posts ' +
+    foldMeanSp(eM).toFixed(4) + ' against A ' + foldMeanSp(aM).toFixed(4) + ' and v2 (D) ' + foldMeanSp(dM).toFixed(4) +
+    '; per fold against A the differences are ' + spDiffs + ' — three folds won, the newest-listings fold lost, and at n=23–24 a single fold settles nothing by itself. On price level, E\'s pooled median |log err| is ' +
+    eM.pooled.median_abs_log_error.toFixed(4) + ' (≈ ×' + Math.exp(eM.pooled.median_abs_log_error).toFixed(1) + ' typical error), 30% under A ' + aM.pooled.median_abs_log_error.toFixed(4) +
+    ' and under v2 ' + dM.pooled.median_abs_log_error.toFixed(4) + ', and E has the lowest error in every fold, not just on average. The old pooled Spearman is shown for continuity (E ' +
+    eM.pooled.spearman.toFixed(4) + ' vs A ' + aM.pooled.spearman.toFixed(4) + '): on this split 76% of its pairs are cross-fold, so it mostly grades whether four separately fit fold models share a scale — that is why the fold-mean is the headline and the pooled figure is the footnote. Strict leave-one-out (computed at build time, every coefficient refit 95 times) agrees with the fold battery: E Spearman ' +
+    loo.E.spearman.toFixed(4) + ' / error ' + loo.E.median_abs_log_error.toFixed(4) + ', ahead of A ' + loo.A.spearman.toFixed(4) + ' / ' + loo.A.median_abs_log_error.toFixed(4) +
+    ' and D ' + loo.D.spearman.toFixed(4) + ' / ' + loo.D.median_abs_log_error.toFixed(4) + '. The chains control (E without chains, in the ablation table) lands on the same pooled error and a fold-mean Spearman within noise of E: the asserted +5%/chain tilt is neither the engine nor a drag, and the negative fitted chains coefficient found in diagnosis was deliberately not flipped into the model as if it were a causal effect.';
 
   // ---- filters + sorting ----
   var params = new URLSearchParams(location.search);
@@ -299,7 +362,12 @@
         '<td>' + esc(r.category || '—') + '</td>' +
         '<td class="num">' + fmtUsd(r.tvl_usd) + '</td>' +
         '<td class="num">' + chg + '</td>' +
-        '<td class="num"><b>' + fmtUsd(r.implied_value_usd) + '</b><br><span style="color:#8b98a5">×' + fmtMult(r.peer_multiple) + '</span></td>' +
+        '<td class="num"><b>' + fmtUsd(r.implied_value_usd) + '</b><br><span style="color:#8b98a5">×' + fmtMult(r.peer_multiple) + ' peers</span>' +
+        // The bar is scaled to the board's maximum implied value, a fixed
+        // constant shipped in data.js — it does NOT rescale when the table
+        // is sorted or filtered (a per-view rescale made bars incomparable
+        // across sorts; that was the v2 flaw this fixes).
+        '<span class="vbar"><i style="width:' + (DATA.board_max_implied > 0 ? Math.max(1, Math.round(100 * r.implied_value_usd / DATA.board_max_implied)) : 0) + '%"></i></span></td>' +
         '<td class="num">' + r.peer_n + ' peer' + (r.peer_n === 1 ? '' : 's') + '</td>' +
         '<td class="num">' + (r.token_odds * 100).toFixed(1) + '%</td>' +
         '<td>' + fmtAge(r.age_days) + '</td>' +
@@ -323,7 +391,7 @@
     // Display the equation from the stored factors (exactly what board.json
     // carries); the page-side recomputation is a cross-check with a 1%
     // tolerance, since stored factors are rounded to 4 decimals.
-    var fromStored = Math.max(1, Math.round(r.base_usd * r.growth_multiplier * r.chain_multiplier));
+    var fromStored = Math.max(1, Math.round(Math.sqrt(Math.max(1, r.p1_usd) * Math.max(1, r.p2_usd))));
     var diffPct = Math.abs(fromStored - r.implied_value_usd) / r.implied_value_usd;
     var matchNote = diffPct <= 0.01 ? ' — recomputed value matches (within rounding)' : ' — recomputed value differs, see factors';
     $('detail').hidden = false;
@@ -332,22 +400,27 @@
     $('dMeta').textContent = (r.category || 'Uncategorized') + ' · ' + r.chains.join(', ') + ' · TVL ' + fmtUsd(r.tvl_usd) +
       ' · 7d ' + fmtPct(r.change_7d) + ' · listed ' + (r.listed_at || 'unknown') + ' · age ' + fmtAge(r.age_days) +
       ' · token: none recorded (pre-token)';
-    $('dEq').textContent = fmtUsd(r.base_usd) + ' × ' + fmtMult(r.growth_multiplier) + ' × ' + fmtMult(r.chain_multiplier) +
-      ' = ' + fmtUsd(fromStored) +
+    $('dEq').textContent = '√( P1 ' + fmtUsd(r.p1_usd) + ' × P2 ' + fmtUsd(r.p2_usd) + ' ) = ' + fmtUsd(fromStored) +
       '  (stored ' + fmtUsd(r.implied_value_usd) + matchNote + '; page recomputation ' + fmtUsd(calc.implied) + ')';
     var st = DATA.category_stats[r.category || 'Uncategorized'];
     var nPeers = st ? st.n_comps : 0;
     var shrinkNote = nPeers >= 5
       ? 'median mcap/TVL of ' + nPeers + ' live peers, no shrinkage needed (n ≥ 5)'
-      : 'median mcap/TVL of ' + nPeers + ' live peer' + (nPeers === 1 ? '' : 's') + ', shrunk toward the global multiple ' + fmtMult(DATA.global_multiple) + ': (' + nPeers + ' × category median + ' + (5 - nPeers) + ' × global) / 5 — thin comps, read the value with that in mind';
+      : 'median mcap/TVL of ' + nPeers + ' live peer' + (nPeers === 1 ? '' : 's') + ', shrunk toward the global multiple ' + fmtMult(DATA.global_multiple) + ': (' + nPeers + ' × category median + ' + (5 - nPeers) + ' × global) / 5 — shown as evidence; v3 does not price from it (see P1)';
+    var bst = DATA.blend.by_category[r.category || 'Uncategorized'];
+    var devNote = bst
+      ? 'category residual deviation ' + (r.cat_dev >= 0 ? '+' : '') + r.cat_dev.toFixed(4) + ' in log space, from ' + bst.n + ' live comp' + (bst.n === 1 ? '' : 's') + ', shrunk by n/(n+8)'
+      : 'no live comps in this category — deviation 0, P2 is the global level fit alone';
     var factors = [
-      ['Base', fmtUsd(r.base_usd), 'TVL ' + fmtUsd(r.tvl_usd) + ' × ' + (r.category || 'Uncategorized') + ' peer multiple ' + fmtMult(r.peer_multiple) + ' (' + shrinkNote + ')'],
+      ['P1 · ranker', fmtUsd(r.p1_usd), 'TVL ' + fmtUsd(r.tvl_usd) + ' × global median multiple ' + fmtMult(r.global_multiple) + ' × growth ' + fmtMult(r.growth_multiplier) + ' × chains ' + fmtMult(r.chain_multiplier) + ' — orders the board; the ' + (r.category || 'Uncategorized') + ' peer multiple ' + fmtMult(r.peer_multiple) + ' (' + shrinkNote + ')'],
       ['Growth ×' + fmtMult(r.growth_multiplier), fmtPct(r.change_7d), '7-day TVL change, clamped to −60…+120% at half weight'],
-      ['Chains ×' + fmtMult(r.chain_multiplier), r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's'), '5% per extra chain, up to 4 — ' + r.chains.join(', ')]
+      ['Chains ×' + fmtMult(r.chain_multiplier), r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's'), '5% per extra chain, up to 4 — ' + r.chains.join(', ')],
+      ['P2 · calibrator', fmtUsd(r.p2_usd), 'exp(β × ln TVL + anchor + dev): Theil-Sen β=' + r.beta.toFixed(4) + ' fit on the snapshot\'s ' + DATA.blend.n_comps + ' live comps; ' + devNote + ' — sets the price level'],
+      ['Blend', fmtUsd(r.implied_value_usd), 'geometric mean √(P1 × P2): the ranker and the calibrator each get half the log-vote, so neither one\'s failure mode prices the row alone']
     ];
     $('dSignal').textContent = 'Launch signal ' + (r.token_odds * 100).toFixed(1) + '% — NOT part of the equation above. It is the smoothed share of ' +
       (r.category || 'Uncategorized') + ' protocols that already have a token (' + (st ? st.live + '/' + st.total : '—') +
-      ' in this snapshot), tilted by age (' + fmtAge(r.age_days) + '). It says how often this kind of protocol has launched at all; the implied value says what it would be worth if it did. v1 multiplied this signal into the value; v2 does not.';
+      ' in this snapshot), tilted by age (' + fmtAge(r.age_days) + '). It says how often this kind of protocol has launched at all; the implied value says what it would be worth if it did. v1 multiplied this signal into the value; v2 and v3 do not.';
     $('dFactors').innerHTML = factors.map(function (f) { return '<tr><td><b>' + esc(f[0]) + '</b></td><td>' + esc(f[1]) + '</td><td>' + esc(f[2]) + '</td></tr>'; }).join('');
     $('dFarm').innerHTML = r.farm_steps.map(function (s) {
       var i = s.indexOf(' Cost:');

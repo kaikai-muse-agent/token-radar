@@ -93,12 +93,15 @@ writeFileSync(
 );
 
 const v = radar.validation;
+const e = v.models.E.pooled;
 const d = v.models.D.pooled;
 const a = v.models.A.pooled;
 const b = v.models.B.pooled;
 const c = v.models.C.pooled;
+const foldMeanSp = (m: { folds: Array<{ spearman: number }> }): number =>
+  Math.round((m.folds.reduce((s, f) => s + f.spearman, 0) / m.folds.length) * 1e4) / 1e4;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: cross-sectional holdout n=${v.sample_n}, 4 folds, pooled median abs log error: v2(D)=${d.median_abs_log_error} (Spearman ${d.spearman}) vs global-median(A)=${a.median_abs_log_error} (Spearman ${a.spearman}), shrunk-category(B)=${b.median_abs_log_error} (Spearman ${b.spearman}), v1-formula(C)=${c.median_abs_log_error} (Spearman ${c.spearman}); v1 reported 1.73\n` +
+    `token radar: cross-sectional holdout n=${v.sample_n}, 4 folds, pooled median abs log error: v3(E)=${e.median_abs_log_error} vs global-median(A)=${a.median_abs_log_error}, shrunk-category(B)=${b.median_abs_log_error}, v1-formula(C)=${c.median_abs_log_error}, v2(D)=${d.median_abs_log_error}; fold-mean Spearman: E=${foldMeanSp(v.models.E)} vs A=${foldMeanSp(v.models.A)} vs D=${foldMeanSp(v.models.D)}; v1 reported 1.73\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
